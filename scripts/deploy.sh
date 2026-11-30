@@ -308,6 +308,9 @@ replace_standby() {
   env -u GITHUB_TOKEN -u DEPLOY_ALERT_WEBHOOK -u DEPLOY_REQUIRE_CI \
     -u DEPLOY_INTERVAL_SEC ALPHA_WEB_RELEASE="${dir}" \
     "${PM2_BIN}" start "${ALPHA_REPO}/ecosystem.standby.config.cjs" >/dev/null 2>&1 || return 1
+  [[ "$(live_release_dir alpha-web-standby)" -ef "${dir}" ]] || {
+    log "ERROR standby is registered against the wrong release"; return 1
+  }
   wait_for_web "${url}"
 }
 
@@ -341,6 +344,9 @@ pm2_swap_to() {
     || { log "ERROR pm2 start from ${dir} failed"; return 1; }
   # Keep the previous standby serving until the replacement primary can
   # answer from its own port. Rollback uses this same ordering.
+  [[ "$(live_release_dir alpha-web)" -ef "${dir}" ]] || {
+    log "ERROR primary is registered against the wrong release"; return 1
+  }
   primary_ready_for_handover || return 1
   replace_standby "${dir}" || return 1
   # `pm2 save` rewrites ~/.pm2/dump.pm2, which is what `pm2 resurrect` reads on
