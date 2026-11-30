@@ -214,16 +214,16 @@ try:
 except Exception:
     raise SystemExit
 for a in apps:
-    if a.get("name") == "alpha-web":
+    if a.get("name") == sys.argv[1]:
         print((a.get("pm2_env") or {}).get("pm_cwd") or "")
         break
-' 2>/dev/null || true
+' "${1:-alpha-web}" 2>/dev/null || true
 }
 
 health_ok() {
-  local i=0 code
+  local url="${1:-${DEPLOY_HEALTH_URL}}" i=0 code
   while [ "${i}" -lt "${DEPLOY_HEALTH_RETRIES}" ]; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 "${DEPLOY_HEALTH_URL}" 2>/dev/null || echo 000)
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 "${url}" 2>/dev/null || echo 000)
     case "${code}" in 2*) return 0 ;; esac
     i=$((i + 1))
     sleep "${DEPLOY_HEALTH_INTERVAL}"
@@ -264,8 +264,64 @@ SWAP_APPS=""
 # process list names a release directory we must not delete.
 PM2_SAVE_OK=1
 
+# Managed outside the normal ecosystem so a primary swap never deletes both
+# listeners. Always resolve the address from the same config that binds it.
+standby_url() {
+  local host
+  host=$(ALPHA_WEB_RELEASE="$1" node -e 'process.stdout.write(require(process.argv[1]).apps[0].env.ALPHA_STANDBY_HOST)' \
+    "${ALPHA_REPO}/ecosystem.standby.config.cjs") || return 1
+  printf 'http://%s:6901/api/health' "${host}"
+}
+
+# Only a direct Alpha response proves that a particular listener is ready.
+web_ready() {
+  curl -fsS -m 8 "$1" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    sys.exit(0 if data.get("service") == "alpha" and data.get("db") == "ok" else 1)
+except (ValueError, AttributeError):
+    sys.exit(1)'
+}
+
+wait_for_web() {
+  local i
+  for ((i=0; i<DEPLOY_HEALTH_RETRIES; i++)); do
+    web_ready "$1" && return 0
+    sleep "${DEPLOY_HEALTH_INTERVAL}"
+  done
+  return 1
+}
+
+primary_ready_for_handover() {
+  local url="http://127.0.0.1:6900/api/health"
+  wait_for_web "${url}" || return 1
+  # Leave the backup up beyond the edge's two-second primary fail_timeout.
+  sleep 3
+  web_ready "${url}"
+}
+
+replace_standby() {
+  local dir="$1" url
+  url=$(standby_url "${dir}") || return 1
+  "${PM2_BIN}" delete alpha-web-standby >/dev/null 2>&1 || true
+  env -u GITHUB_TOKEN -u DEPLOY_ALERT_WEBHOOK -u DEPLOY_REQUIRE_CI \
+    -u DEPLOY_INTERVAL_SEC ALPHA_WEB_RELEASE="${dir}" \
+    "${PM2_BIN}" start "${ALPHA_REPO}/ecosystem.standby.config.cjs" >/dev/null 2>&1 || return 1
+  [[ "$(live_release_dir alpha-web-standby)" -ef "${dir}" ]] || {
+    log "ERROR standby is registered against the wrong release"; return 1
+  }
+  wait_for_web "${url}"
+}
+
 pm2_swap_to() {
-  local dir="$1" app apps
+  local dir="$1" app apps url
+  url=$(standby_url "${dir}") || return 1
+  if ! web_ready "${url}"; then
+    # A healthy primary can serve while we repair/provision its standby. If
+    # both listeners are already down, restore the requested release first.
+    replace_standby "${LIVE_DIR:-${dir}}" || replace_standby "${dir}" || return 1
+  fi
   # Delete the union of what the OLD release declared and what the NEW one
   # declares: an app dropped from the ecosystem must not linger on the old
   # release, and an app added must not be skipped.
@@ -286,6 +342,13 @@ pm2_swap_to() {
   ( cd "${dir}" && env -u GITHUB_TOKEN -u DEPLOY_ALERT_WEBHOOK -u DEPLOY_REQUIRE_CI \
         -u DEPLOY_INTERVAL_SEC "${PM2_BIN}" start ecosystem.config.cjs >/dev/null 2>&1 ) \
     || { log "ERROR pm2 start from ${dir} failed"; return 1; }
+  # Keep the previous standby serving until the replacement primary can
+  # answer from its own port. Rollback uses this same ordering.
+  [[ "$(live_release_dir alpha-web)" -ef "${dir}" ]] || {
+    log "ERROR primary is registered against the wrong release"; return 1
+  }
+  primary_ready_for_handover || return 1
+  replace_standby "${dir}" || return 1
   # `pm2 save` rewrites ~/.pm2/dump.pm2, which is what `pm2 resurrect` reads on
   # boot. If it fails the dump still names the PREVIOUS release directory, and
   # prune_releases is free to delete that directory a few seconds later — so
@@ -613,6 +676,19 @@ main() {
   # there, including a hand deploy — adopt it and stop. Rebuilding the same
   # SHA would only restart every app for nothing.
   if [ "${LIVE_SHA}" = "${TARGET}" ]; then
+    # The first tick after upgrading the poller can still have executed the
+    # old swap. Also repair a missing listener after a reboot or failed save.
+    if [ "${CHECK_ONLY}" != 1 ] && [ -f "${LIVE_DIR}/ecosystem.standby.config.cjs" ]; then
+      if [ "$(live_release_dir alpha-web-standby)" != "${LIVE_DIR}" ] ||
+         ! web_ready "$(standby_url "${LIVE_DIR}")"; then
+        primary_ready_for_handover && replace_standby "${LIVE_DIR}" &&
+          "${PM2_BIN}" save >/dev/null 2>&1 || {
+            log "ERROR standby reconciliation failed"
+            alert "alpha: standby is not ready on release ${TARGET:0:8}"
+            exit 1
+          }
+      fi
+    fi
     [ "${DEPLOYED}" = "${TARGET}" ] || { log "live already at ${TARGET:0:8}; adopting as deployed state"; record_success "${TARGET}"; }
     { [ "${DEPLOY_VERBOSE}" = "1" ] || [ "${CHECK_ONLY}" = "1" ]; } && log "up to date at ${TARGET:0:8} (${LIVE_DIR})"
     exit 0
@@ -734,8 +810,8 @@ main() {
   # itself fails cannot skip the bookkeeping under set -e.
   #
   # And from here a dropped SSH session (HUP) or a stray Ctrl-C must not stop
-  # us: pm2_swap_to deletes every alpha app and then starts them, and dying between
-  # the two leaves nothing serving and nothing that will restart it. Ignore
+  # us: the standby serves while pm2_swap_to re-registers the main release.
+  # Keep the deployment and its rollback alive across a disconnect. Ignore
   # those signals for the few seconds the swap and any rollback take. SIGKILL
   # cannot be caught — pm2 stop's escalation is still a hazard for a MANUAL
   # run of this script under pm2, which is why the poller is a loop that
@@ -743,8 +819,11 @@ main() {
   trap '' HUP INT TERM
   if ! pm2_swap_to "${NEW_DIR}"; then
     record_failure "${TARGET}" swap
-    rollback_to "${LIVE_DIR}" || true
-    discard_release "${NEW_DIR}"
+    if rollback_to "${LIVE_DIR}" && [ "${PM2_SAVE_OK}" = "1" ]; then
+      discard_release "${NEW_DIR}"
+    else
+      log "Retaining ${NEW_DIR} for recovery; a listener or the saved PM2 process list may still use it"
+    fi
     exit 1
   fi
 
@@ -764,8 +843,11 @@ main() {
   fi
 
   record_failure "${TARGET}" swap
-  rollback_to "${LIVE_DIR}" || true
-  discard_release "${NEW_DIR}"
+  if rollback_to "${LIVE_DIR}" && [ "${PM2_SAVE_OK}" = "1" ]; then
+    discard_release "${NEW_DIR}"
+  else
+    log "Retaining ${NEW_DIR} for recovery; a listener or the saved PM2 process list may still use it"
+  fi
   exit 1
 }
 

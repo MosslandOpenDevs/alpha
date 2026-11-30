@@ -265,6 +265,8 @@ type ParsedWhyMovedResponse = {
   points: string[];
 };
 
+export class WhyMovedResponseError extends Error {}
+
 function parseWhyMovedResponse(content: string): ParsedWhyMovedResponse {
   try {
     const json = content.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
@@ -298,7 +300,7 @@ function parseWhyMovedResponse(content: string): ParsedWhyMovedResponse {
       points: value.points as string[],
     };
   } catch (error) {
-    throw new Error(
+    throw new WhyMovedResponseError(
       `Invalid Grok response (${(error as Error).message}): ${content.slice(0, 200)}`
     );
   }

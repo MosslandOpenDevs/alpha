@@ -9,7 +9,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { getVideo, type VideoRecord } from "./mic";
+import { latestVideos, type VideoRecord } from "./mic";
+import { cacheMicFile, forEachMicRow } from "./mic-files";
 
 // SIGNALMAP_ROOT points at a checked-out copy of the SignalMap repo
 // (https://signalmap.moss.land), used to read seed/channels.json and the
@@ -53,10 +54,18 @@ export function getChannel(channelId: string): Channel | null {
   return getAllChannels().find((c) => c.youtube_channel_id === channelId) || null;
 }
 
-/**
- * One-time scan of all yt-*.json filenames → channel_id index.
- * Reads only meta.channel_id from each file (lightweight).
- */
+// The aggregate already contains channel IDs. Keep only that small projection
+// in web workers; the full index also contains claims for every video.
+const readChannelIds = cacheMicFile(path.join(OUTPUT_PATH, "_signalmap.json"), (file) => {
+  const ids = new Map<string, string>();
+  forEachMicRow(file, "videos", (row) => {
+    if (typeof row.videoId === "string" && typeof row.channelId === "string" && row.channelId) {
+      ids.set(row.videoId, row.channelId);
+    }
+  });
+  return ids;
+}, () => new Map<string, string>());
+
 function buildChannelVideoIndex(): Map<string, string[]> {
   if (_channelVideosCache && Date.now() - _channelVideosLoadedAt < TTL_MS) {
     return _channelVideosCache;
@@ -67,21 +76,29 @@ function buildChannelVideoIndex(): Map<string, string[]> {
     _channelVideosLoadedAt = Date.now();
     return index;
   }
-  const files = fs.readdirSync(OUTPUT_PATH).filter((f) => f.startsWith("yt-") && f.endsWith(".json"));
-  for (const f of files) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(path.join(OUTPUT_PATH, f), "utf8")) as {
-        meta?: { channel_id?: string };
-        source?: { videoId?: string };
-      };
-      const channelId = raw.meta?.channel_id;
-      const videoId = raw.source?.videoId || f.replace(/^yt-/, "").replace(/\.json$/, "");
-      if (channelId) {
-        if (!index.has(channelId)) index.set(channelId, []);
-        index.get(channelId)!.push(videoId);
+  let indexedIds: Map<string, string>;
+  try {
+    indexedIds = readChannelIds();
+  } catch {
+    indexedIds = new Map(); // Legacy corpus or a partial first aggregate.
+  }
+  for (const file of fs.readdirSync(OUTPUT_PATH)) {
+    if (!file.startsWith("yt-") || !file.endsWith(".json")) continue;
+    let videoId = file.slice(3, -5);
+    let channelId = indexedIds.get(videoId);
+    if (!channelId) {
+      // Files may be newer than the published aggregate, or predate it.
+      try {
+        const row = JSON.parse(fs.readFileSync(path.join(OUTPUT_PATH, file), "utf8"));
+        channelId = row.meta?.channel_id;
+        videoId = row.source?.videoId || videoId;
+      } catch {
+        continue;
       }
-    } catch {
-      // skip malformed
+    }
+    if (channelId) {
+      if (!index.has(channelId)) index.set(channelId, []);
+      index.get(channelId)!.push(videoId);
     }
   }
   _channelVideosCache = index;
@@ -92,15 +109,7 @@ function buildChannelVideoIndex(): Map<string, string[]> {
 export function getVideosByChannel(channelId: string, limit = 30): VideoRecord[] {
   const index = buildChannelVideoIndex();
   const videoIds = index.get(channelId) || [];
-  const recs = videoIds
-    .map((id) => getVideo(id))
-    .filter((v): v is VideoRecord => !!v);
-  recs.sort((a, b) => {
-    const ta = a.meta.published_at ? Date.parse(a.meta.published_at) : 0;
-    const tb = b.meta.published_at ? Date.parse(b.meta.published_at) : 0;
-    return tb - ta;
-  });
-  return recs.slice(0, limit);
+  return latestVideos(videoIds, limit);
 }
 
 export type ChannelFingerprint = {

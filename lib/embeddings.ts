@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getDb } from "./db";
+import { forEachMicRow } from "./mic-files";
 
 const MIC_DATA_PATH =
   process.env.MIC_DATA_PATH || path.join(process.cwd(), "mic-data");
@@ -37,11 +38,14 @@ let _eventEmbeds: CanonicalEmbed[] | null = null;
 function loadCanonicalEmbeds(file: string): CanonicalEmbed[] {
   const p = path.join(MIC_DATA_PATH, file);
   if (!fs.existsSync(p)) return [];
-  const raw = JSON.parse(fs.readFileSync(p, "utf8"));
-  const items = (raw.items || []) as { id: string; label: string; centroid?: number[] }[];
-  return items
-    .filter((it) => Array.isArray(it.centroid) && it.centroid.length === EMBED_DIM)
-    .map((it) => ({ id: it.id, label: it.label, centroid: it.centroid! }));
+  const records: CanonicalEmbed[] = [];
+  forEachMicRow(p, "items", (row) => {
+    if (typeof row.id === "string" && typeof row.label === "string" &&
+        Array.isArray(row.centroid) && row.centroid.length === EMBED_DIM) {
+      records.push({ id: row.id, label: row.label, centroid: row.centroid as number[] });
+    }
+  });
+  return records;
 }
 
 export function getEntityEmbeds(): CanonicalEmbed[] {

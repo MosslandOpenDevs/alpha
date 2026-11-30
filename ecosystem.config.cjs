@@ -80,7 +80,11 @@ module.exports = {
       },
       max_memory_restart: "768M",
       instances: 1,
-      exec_mode: "fork",
+      // PM2 starts a replacement listener before retiring a cluster worker
+      // on memory reload. The separately registered standby covers deploys.
+      exec_mode: "cluster",
+      listen_timeout: 30000,
+      kill_timeout: 90000,
       autorestart: true,
       watch: false,
     },
@@ -118,7 +122,7 @@ module.exports = {
     }),
     cronApp({
       name: "alpha-brief-cron",
-      script: "scripts/generate-brief.ts",
+      script: "scripts/generate-brief.ts --scheduled",
       cronRestart: "30 23 * * *",
       note: "매일 08:30 KST — 어제(KST) daily brief",
     }),
