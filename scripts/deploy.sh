@@ -819,10 +819,10 @@ main() {
   trap '' HUP INT TERM
   if ! pm2_swap_to "${NEW_DIR}"; then
     record_failure "${TARGET}" swap
-    if rollback_to "${LIVE_DIR}"; then
+    if rollback_to "${LIVE_DIR}" && [ "${PM2_SAVE_OK}" = "1" ]; then
       discard_release "${NEW_DIR}"
     else
-      log "Retaining ${NEW_DIR} for recovery; a listener may still use it"
+      log "Retaining ${NEW_DIR} for recovery; a listener or the saved PM2 process list may still use it"
     fi
     exit 1
   fi
@@ -843,10 +843,10 @@ main() {
   fi
 
   record_failure "${TARGET}" swap
-  if rollback_to "${LIVE_DIR}"; then
+  if rollback_to "${LIVE_DIR}" && [ "${PM2_SAVE_OK}" = "1" ]; then
     discard_release "${NEW_DIR}"
   else
-    log "Retaining ${NEW_DIR} for recovery; a listener may still use it"
+    log "Retaining ${NEW_DIR} for recovery; a listener or the saved PM2 process list may still use it"
   fi
   exit 1
 }
