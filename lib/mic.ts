@@ -360,10 +360,20 @@ export function stanceDistribution(videos: VideoRecord[]): StanceDistribution {
 
 // ─── pulses ──────────────────────────────────────────────────────────
 
-export function getAllPulses(): Pulse[] {
-  if (fresh(_pulsesCache)) return _pulsesCache!.data;
+/** Read only records that already existed when a missed brief was due. */
+export function getVideoAsOf(videoId: string, cutoff: number): VideoRecord | null {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+  const file = path.join(MIC_DATA_PATH, `yt-${videoId}.json`);
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat || stat.mtimeMs > cutoff) return null;
+  return getVideo(videoId);
+}
+
+export function getAllPulses(archiveWindow?: { start: number; cutoff: number }): Pulse[] {
+  if (!archiveWindow && fresh(_pulsesCache)) return _pulsesCache!.data;
   const dir = path.join(MIC_DATA_PATH, "pulses");
   if (!fs.existsSync(dir)) {
+    if (archiveWindow) return [];
     const loadedAt = Date.now();
     _pulsesCache = { data: [], loadedAt };
     _pulseDiagnosticsCache = {
@@ -381,7 +391,12 @@ export function getAllPulses(): Pulse[] {
   const seenIds = new Set<string>();
   for (const f of files) {
     try {
-      const raw = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+      const file = path.join(dir, f);
+      if (archiveWindow) {
+        const { mtimeMs } = fs.statSync(file);
+        if (mtimeMs < archiveWindow.start || mtimeMs > archiveWindow.cutoff) continue;
+      }
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       if (
         !raw ||
         typeof raw.id !== "string" ||
@@ -427,6 +442,8 @@ export function getAllPulses(): Pulse[] {
   pulses.sort(
     (a, b) => Date.parse(b.detectedAt) - Date.parse(a.detectedAt)
   );
+  // A historical subset must never replace the complete live cache.
+  if (archiveWindow) return pulses;
   const loadedAt = Date.now();
   const diagnostics: PulseLoadDiagnostics = {
     invalidFiles,

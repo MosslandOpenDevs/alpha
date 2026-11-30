@@ -122,6 +122,7 @@ async function main(parsed: ParsedArgs) {
 
   const {
     generateWhyMoved,
+    WhyMovedResponseError,
     getWhyMoved,
     kstDateForTimestamp,
     kstDayBounds,
@@ -284,13 +285,20 @@ async function main(parsed: ParsedArgs) {
   let skipped = 0;
   let failed = 0;
 
+  let retried = 0;
   for (const { asset, date, pulseIds, reason } of selected) {
     process.stdout.write(
       `  ${asset} × ${date}${reason === "stale" ? " (refresh)" : ""}${isOpenDay(date) ? " (open day)" : ""} ... `
     );
     try {
-      const article = await generateWhyMoved(asset, date, {
-        expectedPulseIds: pulseIds,
+      const generate = () => generateWhyMoved(asset, date, { expectedPulseIds: pulseIds });
+      const article = await generate().catch((err) => {
+        if (!parsed.automatic || retried > 0 || !(err instanceof WhyMovedResponseError)) throw err;
+        // Invalid model responses are rejected before caching. Give the first
+        // malformed article one fresh attempt; never retry an entire batch.
+        retried++;
+        console.warn("Retrying article after invalid model output.");
+        return generate();
       });
       if (article && samePulseIds(article.pulses, pulseIds)) {
         if (reason === "stale") refreshed++;
@@ -315,7 +323,7 @@ async function main(parsed: ParsedArgs) {
   const summary =
     `created=${created} refreshed=${refreshed} cached=${cached} ` +
     `stale_detected=${stale} stale_auto=${staleRecent.length} relocated_detected=${relocated} ` +
-    `skipped=${skipped} failed=${failed} remaining=${remaining}`;
+    `skipped=${skipped} failed=${failed} retried=${retried} remaining=${remaining}`;
   console.log(
     `\nDone. Created ${created}, refreshed ${refreshed}, cached ${cached}, skipped ${skipped}, failed ${failed}, remaining ${remaining}.`
   );

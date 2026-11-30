@@ -21,6 +21,7 @@
  */
 
 import { getDb } from "./db";
+import { kstDayBounds } from "./kst";
 import { chat } from "./grok";
 import {
   getAllEntities,
@@ -29,6 +30,7 @@ import {
   getAllPulses,
   getVideosPublishedBetween,
   getVideo,
+  getVideoAsOf,
   type Pulse,
   type VideoIndexEntry,
 } from "./mic";
@@ -178,15 +180,37 @@ export type BriefInputs = {
 
 /** Everything the model will see for `date`, as text blocks. Exported so the
  *  input side can be inspected without a model call. */
-export function buildBriefInputs(date: string): BriefInputs {
-  const { start, end } = dayBounds(date);
-  const pulses = getAllPulses().filter((p) => {
+export function buildBriefInputs(date: string, historical = false): BriefInputs {
+  const { start, end } = kstDayBounds(date);
+  const cutoff = end + 8.5 * 3600_000; // next morning, 08:30 KST
+  const pulses = getAllPulses(historical ? { start, cutoff } : undefined).filter((p) => {
     const t = Date.parse(p.detectedAt);
+    if (historical && p.verifiedAt && Date.parse(p.verifiedAt) > cutoff) return false;
     return t >= start && t < end;
   });
   const dayVideosAll = getVideosPublishedBetween(start, end);
   const marketAll = marketVideos(start, end);
-  const vids = marketAll.slice(0, 12);
+  // For a late edition, read the original per-video records available by the
+  // intended 08:30 KST publication time. The current index is a candidate list.
+  const vids: VideoIndexEntry[] = [];
+  for (const candidate of marketAll) {
+    if (vids.length === 12) break;
+    if (!historical) {
+      vids.push(candidate);
+      continue;
+    }
+    const rec = getVideoAsOf(candidate.videoId, cutoff);
+    const published = Date.parse(rec?.meta.published_at ?? "");
+    if (!rec?.analysis?.summary_oneline || !(published >= start && published < end)) continue;
+    vids.push({
+      videoId: candidate.videoId,
+      videoTitle: rec.meta.title,
+      publishedAt: rec.meta.published_at,
+      channelName: rec.meta.author_name,
+      summaryOneline: rec.analysis.summary_oneline,
+      claims: rec.analysis.claims,
+    });
+  }
   // Entities/topics/events are ranked against every market video of the day,
   // not just the twelve shown, so "what the day was about" is not an artefact
   // of the display cap.
@@ -211,22 +235,23 @@ export function buildBriefInputs(date: string): BriefInputs {
     if (q && v.channelName) quotePool.push({ text: line(q.text, 80), source: line(v.channelName, 24) });
   }
 
-  const ents = rankByDayVideos(getAllEntities(), dayIds, 8);
+  const ents = historical ? [] : rankByDayVideos(getAllEntities(), dayIds, 8);
   const entityLines = ents.map(({ item: e, hits }) => {
     const s = getSynthesis("entity", e.id);
     const synth = s ? ` · 합성 카드(${s.generatedAt.slice(5, 10)}): ${line(s.oneLine, 90)}` : "";
     return `- ${e.label} (오늘 영상 ${hits}편)${synth}`;
   });
-  const topicLines = rankByDayVideos(getAllTopics(), dayIds, 6).map(
+  const topicLines = historical ? [] : rankByDayVideos(getAllTopics(), dayIds, 6).map(
     ({ item: t, hits }) => `- ${t.label} (오늘 영상 ${hits}편)${t.description ? `: ${line(t.description, 90)}` : ""}`
   );
-  const eventLines = rankByDayVideos(getAllEvents(), dayIds, 6).map(
+  const eventLines = historical ? [] : rankByDayVideos(getAllEvents(), dayIds, 6).map(
     ({ item: ev, hits }) => `- ${ev.label} (오늘 영상 ${hits}편${ev.dateHint ? `, 시점: ${ev.dateHint}` : ", 시점 미상"})`
   );
 
   return {
     pulseLines: pulseAggregateLines(pulses),
-    macroLines: macroLines(date),
+    // FRED/ECOS rows are overwritten on revisions. There is no as-of vintage.
+    macroLines: historical ? [] : macroLines(date),
     videoLines,
     claimLines,
     quotePool,
@@ -285,27 +310,41 @@ export function getBriefSummary(date: string): BriefSummary | null {
   };
 }
 
-/** Bounds for the given calendar date interpreted as KST (Asia/Seoul, UTC+9).
- *  KST midnight 00:00 corresponds to UTC 15:00 of the previous day. */
-function dayBounds(date: string): { start: number; end: number } {
-  const KST_OFFSET_MS = 9 * 3600_000;
-  const start = Date.parse(date + "T00:00:00Z") - KST_OFFSET_MS;
-  const end = start + 24 * 3600_000;
-  return { start, end };
+/** Translate scans today through 12 days before yesterday. Publish yesterday
+ *  first, then fill at most one older gap, oldest first before it ages out. */
+export function missingScheduledBriefs(yesterday: string, hasBrief: (date: string) => boolean): string[] {
+  const dates = hasBrief(yesterday) ? [] : [yesterday];
+  const midnight = Date.parse(yesterday + "T00:00:00Z");
+  for (let daysAgo = 12; daysAgo >= 1; daysAgo--) {
+    const date = new Date(midnight - daysAgo * 86_400_000).toISOString().slice(0, 10);
+    if (!hasBrief(date)) {
+      dates.push(date);
+      break;
+    }
+  }
+  return dates;
 }
 
 export async function generateBriefSummary(
-  date: string
+  date: string,
+  { historical = false, onlyIfMissing = false } = {}
 ): Promise<{ summary: BriefSummary; cacheHit: boolean; costUsd: number }> {
   ensureTable();
 
-  const inp = buildBriefInputs(date);
+  if (onlyIfMissing) {
+    const existing = getBriefSummary(date);
+    if (existing) return { summary: existing, cacheHit: true, costUsd: 0 };
+  }
+  const inp = buildBriefInputs(date, historical);
   const nonEmpty = inp.pulseLines.length + inp.videoLines.length + inp.macroLines.length;
   if (nonEmpty === 0) {
     throw new Error(`No data for ${date}`);
   }
   const block = (lines: string[]) => (lines.length ? lines.join("\n") : "(없음)");
   const quoteLines = inp.quotePool.map((q) => `- "${q.text}" — ${q.source}`);
+  const videoCoverage = historical
+    ? `발행 예정 시각까지 보관된 영상 중 시장 관련 ${inp.videoLines.length}편`
+    : `관련도 상위 ${inp.videoLines.length}편 / 시장 관련 ${inp.counts.marketVideos}편 / 전체 ${inp.counts.dayVideos}편`;
 
   const prompt = `${date} (KST) 한국 시장 일일 브리프. 아래는 전부 이 날짜의 자료입니다.
 
@@ -315,7 +354,7 @@ ${block(inp.pulseLines)}
 매크로 (${date} 기준 최신 관측치):
 ${block(inp.macroLines)}
 
-이 날 올라온 시장 영상 (관련도 상위 ${inp.videoLines.length}편 / 시장 관련 ${inp.counts.marketVideos}편 / 전체 ${inp.counts.dayVideos}편):
+이 날 올라온 시장 영상 (${videoCoverage}):
 ${block(inp.videoLines)}
 
 영상의 핵심 주장:
@@ -401,9 +440,9 @@ ${block(inp.eventLines)}
     generatedAt: new Date().toISOString(),
   };
 
-  getDb()
+  const write = getDb()
     .prepare(
-      `INSERT OR REPLACE INTO alpha_brief_summaries
+      `INSERT OR ${onlyIfMissing ? "IGNORE" : "REPLACE"} INTO alpha_brief_summaries
         (date, one_line, why, points, quotes, generated_at, cost_usd)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
@@ -417,5 +456,10 @@ ${block(inp.eventLines)}
       result.costUsd
     );
 
+  if (write.changes === 0) {
+    const concurrent = getBriefSummary(date);
+    if (!concurrent) throw new Error(`Failed to persist brief for ${date}`);
+    return { summary: concurrent, cacheHit: result.cacheHit, costUsd: result.costUsd };
+  }
   return { summary, cacheHit: result.cacheHit, costUsd: result.costUsd };
 }

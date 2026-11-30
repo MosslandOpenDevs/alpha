@@ -122,7 +122,7 @@ module.exports = {
     }),
     cronApp({
       name: "alpha-brief-cron",
-      script: "scripts/generate-brief.ts",
+      script: "scripts/generate-brief.ts --scheduled",
       cronRestart: "30 23 * * *",
       note: "매일 08:30 KST — 어제(KST) daily brief",
     }),
