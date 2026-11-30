@@ -325,6 +325,30 @@ export function missingScheduledBriefs(yesterday: string, hasBrief: (date: strin
   return dates;
 }
 
+function parseBriefResponse(content: string): Pick<BriefSummary, "oneLine" | "why" | "points" | "quotes"> {
+  let parsed: Partial<BriefSummary> | null;
+  try {
+    parsed = JSON.parse(content.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
+  } catch {
+    throw new Error("Invalid JSON from Grok");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected a brief object from Grok");
+  }
+  if ((parsed.oneLine != null && typeof parsed.oneLine !== "string") ||
+      (parsed.why != null && typeof parsed.why !== "string")) {
+    throw new Error("Invalid brief headline or rationale from Grok");
+  }
+  const points = (Array.isArray(parsed.points) ? parsed.points : [])
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    .slice(0, 5);
+  if (points.length < 3) throw new Error(`Too few points from Grok (${points.length})`);
+  const quotes = (Array.isArray(parsed.quotes) ? parsed.quotes : []).filter(
+    (q) => q && typeof q.text === "string" && typeof q.source === "string"
+  );
+  return { oneLine: parsed.oneLine ?? "", why: parsed.why ?? "", points, quotes };
+}
+
 export async function generateBriefSummary(
   date: string,
   { historical = false, onlyIfMissing = false } = {}
@@ -402,41 +426,15 @@ ${block(inp.eventLines)}
       },
       { role: "user", content: prompt },
     ],
-    { promptVersion: PROMPT_VERSION, maxTokens: 900, temperature: 0.3 }
+    { promptVersion: PROMPT_VERSION, maxTokens: 900, temperature: 0.3, validateContent: parseBriefResponse }
   );
 
-  let parsed: {
-    oneLine: string;
-    why: string;
-    points: string[];
-    quotes: { text: string; source: string }[];
-  };
-  try {
-    const json = result.content.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
-    parsed = JSON.parse(json);
-  } catch {
-    throw new Error(`Invalid JSON from Grok: ${result.content.slice(0, 200)}`);
-  }
-
+  const parsed = parseBriefResponse(result.content);
   const allowedSources = new Set(inp.quotePool.map((q) => q.source));
-  const points = (Array.isArray(parsed.points) ? parsed.points : [])
-    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    .slice(0, 5);
-  if (points.length < 3) {
-    throw new Error(`Too few points from Grok (${points.length})`);
-  }
-  // A quote the model did not take from the pool is not a quote — it is the
-  // model's own sentence with a made-up source label ("엔티티 업데이트" was one).
-  const quotes = (Array.isArray(parsed.quotes) ? parsed.quotes : []).filter(
-    (q): q is { text: string; source: string } =>
-      !!q && typeof q.text === "string" && typeof q.source === "string" && allowedSources.has(q.source)
-  );
   const summary: BriefSummary = {
     date,
-    oneLine: parsed.oneLine || "",
-    why: parsed.why || "",
-    points,
-    quotes,
+    ...parsed,
+    quotes: parsed.quotes.filter((q) => allowedSources.has(q.source)),
     generatedAt: new Date().toISOString(),
   };
 

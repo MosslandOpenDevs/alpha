@@ -18,6 +18,7 @@ const pulse = (id: string) => ({
 let brief: typeof import("../lib/brief");
 
 before(async () => {
+  process.env.GROK_API_KEY = "test";
   process.env.MIC_DATA_PATH = dir;
   process.env.DB_PATH = path.join(dir, "brief.sqlite");
   fs.mkdirSync(pulses);
@@ -56,6 +57,38 @@ it("uses only contemporaneous archives for catch-up and retains the full live pu
   assert.equal(JSON.stringify(input).includes("LATER INDEX"), false);
   assert.deepEqual(input.macroLines, []);
   assert.equal(brief.buildBriefInputs(date).counts.pulses, 2);
+});
+
+it("keeps invalid briefs out of the response cache and replaces a legacy invalid hit", async (t) => {
+  const valid = { oneLine: "headline", why: "detail", points: ["one", "two", "three"] };
+  let content = JSON.stringify({ points: ["short"] });
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ choices: [{ message: { content } }] })
+  );
+  const generate = () => brief.generateBriefSummary(date, { historical: true, onlyIfMissing: true });
+  const db = new Database(process.env.DB_PATH!);
+  try {
+    await assert.rejects(generate, /Too few points/);
+    const count = db.prepare("SELECT COUNT(*) AS n FROM alpha_ai_runs");
+    assert.deepEqual(count.get(), { n: 0 });
+    assert.equal(brief.getBriefSummary(date), null);
+    content = JSON.stringify(valid);
+    assert.equal((await generate()).summary.oneLine, "headline");
+
+    // Recreate the pre-validation state: an unusable cached response and no
+    // published brief. A catch-up must fetch once and replace the same hash.
+    db.prepare("DELETE FROM alpha_brief_summaries WHERE date = ?").run(date);
+    db.prepare("UPDATE alpha_ai_runs SET output_text = ?").run("truncated JSON");
+    content = JSON.stringify({ ...valid, oneLine: "recovered" });
+    assert.equal((await generate()).summary.oneLine, "recovered");
+    assert.deepEqual(count.get(), { n: 1 });
+    assert.deepEqual(db.prepare("SELECT output_text FROM alpha_ai_runs").get(), { output_text: content });
+    assert.equal(fetch.mock.callCount(), 3);
+    assert.equal((await generate()).cacheHit, true);
+    assert.equal(fetch.mock.callCount(), 3);
+  } finally {
+    db.close();
+  }
 });
 
 for (const [scenario, calls, status] of [
