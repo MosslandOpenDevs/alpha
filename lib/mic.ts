@@ -9,13 +9,13 @@
  * and the per-video `yt-*.json` files emitted by the SignalMap pipeline
  * (https://signalmap.moss.land — separate repo). Default: ./mic-data
  *
- * Caching: in-process LRU on canonical data (5 min TTL). Per-video reads
- * are filesystem cached by Node's path resolution; with O(1k) videos that's
- * fine. For large scale, swap to a real cache.
+ * Canonical rows stream from versioned snapshots. Full per-video records and
+ * the smaller metadata used to rank them have separate, bounded caches.
  */
 
 import fs from "node:fs";
 import path from "node:path";
+import { cacheMicFile, forEachMicRow } from "./mic-files";
 
 const MIC_DATA_PATH =
   process.env.MIC_DATA_PATH || path.join(process.cwd(), "mic-data");
@@ -134,57 +134,28 @@ export type PulseLoadDiagnostics = {
 };
 const TTL_MS = 5 * 60 * 1000;
 
-let _entitiesCache: Cache<Entity[]> | null = null;
-let _topicsCache: Cache<Topic[]> | null = null;
-let _eventsCache: Cache<EventItem[]> | null = null;
 let _pulsesCache: Cache<Pulse[]> | null = null;
-let _videoIndexCache: Cache<VideoIndexEntry[]> | null = null;
 let _pulseDiagnosticsCache: Cache<PulseLoadDiagnostics> | null = null;
 
 function fresh<T>(c: Cache<T> | null): boolean {
   return !!c && Date.now() - c.loadedAt < TTL_MS;
 }
 
-function readCanonical<T>(file: string, stripEmbeds = true): T[] {
-  const p = path.join(MIC_DATA_PATH, file);
-  if (!fs.existsSync(p)) return [];
-  const raw = JSON.parse(fs.readFileSync(p, "utf8"));
-  const items = (raw.items as Record<string, unknown>[]) || [];
-  if (stripEmbeds) {
-    return items.map((it) => {
-      const { embedding, centroid, ...rest } = it as {
-        embedding?: unknown;
-        centroid?: unknown;
-        [k: string]: unknown;
-      };
-      void embedding;
-      void centroid;
-      return rest as T;
+function canonicalReader<T>(file: string) {
+  return cacheMicFile(path.join(MIC_DATA_PATH, file), (p) => {
+    const records: T[] = [];
+    forEachMicRow(p, "items", (item) => {
+      delete item.embedding;
+      delete item.centroid;
+      records.push(item as T);
     });
-  }
-  return items as T[];
+    return records;
+  }, () => []);
 }
 
-export function getAllEntities(): Entity[] {
-  if (fresh(_entitiesCache)) return _entitiesCache!.data;
-  const data = readCanonical<Entity>("canonical-entities.json");
-  _entitiesCache = { data, loadedAt: Date.now() };
-  return data;
-}
-
-export function getAllTopics(): Topic[] {
-  if (fresh(_topicsCache)) return _topicsCache!.data;
-  const data = readCanonical<Topic>("canonical-topics.json");
-  _topicsCache = { data, loadedAt: Date.now() };
-  return data;
-}
-
-export function getAllEvents(): EventItem[] {
-  if (fresh(_eventsCache)) return _eventsCache!.data;
-  const data = readCanonical<EventItem>("canonical-events.json");
-  _eventsCache = { data, loadedAt: Date.now() };
-  return data;
-}
+export const getAllEntities = canonicalReader<Entity>("canonical-entities.json");
+export const getAllTopics = canonicalReader<Topic>("canonical-topics.json");
+export const getAllEvents = canonicalReader<EventItem>("canonical-events.json");
 
 export function getEntity(id: string): Entity | null {
   return getAllEntities().find((e) => e.id === id) || null;
@@ -204,25 +175,81 @@ export function getEntitiesByType(type: EntityType): Entity[] {
 
 // ─── per-video reader ────────────────────────────────────────────────
 
-const videoCache = new Map<string, { rec: VideoRecord; loadedAt: number }>();
-const VIDEO_TTL_MS = 30 * 60 * 1000;
+class VideoLru<T> {
+  private readonly entries = new Map<string, Cache<T> & { bytes: number }>();
+  private bytes = 0;
 
-export function getVideo(videoId: string): VideoRecord | null {
+  constructor(private readonly maxEntries: number, private readonly maxBytes: number) {}
+
+  get(id: string): Cache<T> | undefined {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    this.entries.delete(id);
+    if (Date.now() - entry.loadedAt >= 30 * 60_000) {
+      this.bytes -= entry.bytes;
+      return;
+    }
+    this.entries.set(id, entry);
+    return entry;
+  }
+
+  // Called after a miss, so the key is not already part of the byte total.
+  put(id: string, entry: Cache<T>, bytes: number) {
+    if (bytes > this.maxBytes) return;
+    while (this.entries.size >= this.maxEntries || this.bytes + bytes > this.maxBytes) {
+      const oldest = this.entries.keys().next().value!;
+      this.bytes -= this.entries.get(oldest)!.bytes;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(id, { ...entry, bytes });
+    this.bytes += bytes;
+  }
+}
+
+const videoCache = new VideoLru<VideoRecord>(512, 16 * 1024 * 1024);
+type VideoFacts = {
+  published?: string;
+  entities?: string[];
+  topic?: string | null;
+  events?: string[];
+};
+const videoFactsCache = new VideoLru<VideoFacts>(16_384, 8 * 1024 * 1024);
+
+function readVideo(videoId: string): Cache<VideoRecord> | null {
   const cached = videoCache.get(videoId);
-  if (cached && Date.now() - cached.loadedAt < VIDEO_TTL_MS) return cached.rec;
-
+  if (cached) return cached;
   const p = path.join(MIC_DATA_PATH, `yt-${videoId}.json`);
-  if (!fs.existsSync(p)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(p, "utf8")) as VideoRecord & {
-      embedding?: unknown;
-    };
-    delete raw.embedding;
-    videoCache.set(videoId, { rec: raw, loadedAt: Date.now() });
-    return raw;
+    const bytes = fs.readFileSync(p);
+    const record = JSON.parse(bytes.toString("utf8")) as VideoRecord & { embedding?: unknown };
+    delete record.embedding;
+    const entry = { data: record, loadedAt: Date.now() };
+    videoCache.put(videoId, entry, bytes.length);
+    return entry;
   } catch {
     return null;
   }
+}
+
+export function getVideo(videoId: string): VideoRecord | null {
+  return readVideo(videoId)?.data ?? null;
+}
+
+function getVideoFacts(videoId: string): VideoFacts | null {
+  const cached = videoFactsCache.get(videoId);
+  if (cached) return cached.data;
+  const entry = readVideo(videoId);
+  if (!entry) return null;
+  const v = entry.data;
+  // Detach strings from the original, much larger JSON buffer. The metadata
+  // cache then retains only the small fields used across ranking and co-mentions.
+  const json = JSON.stringify({
+    published: v.meta?.published_at,
+    entities: v.canonical_entity_ids, topic: v.canonical_topic_id, events: v.canonical_event_ids,
+  });
+  const facts: VideoFacts = JSON.parse(json);
+  videoFactsCache.put(videoId, { data: facts, loadedAt: entry.loadedAt }, json.length * 2);
+  return facts;
 }
 
 /**
@@ -231,8 +258,8 @@ export function getVideo(videoId: string): VideoRecord | null {
  * quotes, WITHOUT the transcript or embedding.
  *
  * This is the only way to ask "what was published on day X" without opening
- * all 11k `yt-*.json` files (2+ GB). One 28 MB parse, cached like the
- * canonical files.
+ * every `yt-*.json` file. Stream and cache rows from the aggregate,
+ * refreshing only when the source file changes.
  */
 export type VideoIndexEntry = {
   videoId: string;
@@ -248,26 +275,22 @@ export type VideoIndexEntry = {
   quotes?: { text?: string; ts_seconds?: number }[];
 };
 
+const readVideoIndex = cacheMicFile(path.join(MIC_DATA_PATH, "_signalmap.json"), (file) => {
+  const rows: VideoIndexEntry[] = [];
+  forEachMicRow(file, "videos", (row) => {
+    delete row.embedding;
+    rows.push(row as VideoIndexEntry);
+  });
+  return rows;
+}, () => []);
+
 export function getVideoIndex(): VideoIndexEntry[] {
-  if (fresh(_videoIndexCache)) return _videoIndexCache!.data;
-  const p = path.join(MIC_DATA_PATH, "_signalmap.json");
-  let data: VideoIndexEntry[] = [];
-  if (fs.existsSync(p)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(p, "utf8")) as { videos?: Record<string, unknown>[] };
-      data = (raw.videos ?? []).map((v) => {
-        const { embedding, ...rest } = v as { embedding?: unknown; [k: string]: unknown };
-        void embedding;
-        return rest as VideoIndexEntry;
-      });
-    } catch {
-      // A half-written file (SignalMap rewrites it) reads as no index this
-      // round; the next TTL expiry tries again.
-      data = [];
-    }
+  try {
+    return readVideoIndex();
+  } catch {
+    // A first read can race an upstream rewrite.
+    return [];
   }
-  _videoIndexCache = { data, loadedAt: Date.now() };
-  return data;
 }
 
 /** Videos whose publishedAt falls in [start, end) (epoch ms). Newest first. */
@@ -281,47 +304,34 @@ export function getVideosPublishedBetween(start: number, end: number): VideoInde
     .sort((a, b) => Date.parse(b.publishedAt!) - Date.parse(a.publishedAt!));
 }
 
-/** Get videos for an entity, ordered by published_at desc when available. */
+/** Rank lightweight metadata before opening the few full records a caller needs. */
+export function latestVideos(videoIds: string[], limit: number): VideoRecord[] {
+  const ranked: { id: string; time: number }[] = [];
+  for (const id of videoIds) {
+    const facts = getVideoFacts(id);
+    if (facts) ranked.push({ id, time: facts.published ? Date.parse(facts.published) : 0 });
+  }
+  ranked.sort((a, b) => b.time - a.time);
+  const videos: VideoRecord[] = [];
+  // Scan beyond the limit when a file was removed since its metadata was cached.
+  for (const row of ranked) {
+    if (videos.length === limit) break;
+    const record = getVideo(row.id);
+    if (record) videos.push(record);
+  }
+  return videos.slice(0, limit);
+}
+
 export function getVideosForEntity(entityId: string, limit = 12): VideoRecord[] {
-  const ent = getEntity(entityId);
-  if (!ent) return [];
-  const recs = ent.videoIds
-    .map((id) => getVideo(id))
-    .filter((v): v is VideoRecord => !!v);
-  recs.sort((a, b) => {
-    const ta = a.meta.published_at ? Date.parse(a.meta.published_at) : 0;
-    const tb = b.meta.published_at ? Date.parse(b.meta.published_at) : 0;
-    return tb - ta;
-  });
-  return recs.slice(0, limit);
+  return latestVideos(getEntity(entityId)?.videoIds ?? [], limit);
 }
 
 export function getVideosForTopic(topicId: string, limit = 12): VideoRecord[] {
-  const t = getTopic(topicId);
-  if (!t) return [];
-  const recs = t.videoIds
-    .map((id) => getVideo(id))
-    .filter((v): v is VideoRecord => !!v);
-  recs.sort((a, b) => {
-    const ta = a.meta.published_at ? Date.parse(a.meta.published_at) : 0;
-    const tb = b.meta.published_at ? Date.parse(b.meta.published_at) : 0;
-    return tb - ta;
-  });
-  return recs.slice(0, limit);
+  return latestVideos(getTopic(topicId)?.videoIds ?? [], limit);
 }
 
 export function getVideosForEvent(eventId: string, limit = 12): VideoRecord[] {
-  const e = getEvent(eventId);
-  if (!e) return [];
-  const recs = e.videoIds
-    .map((id) => getVideo(id))
-    .filter((v): v is VideoRecord => !!v);
-  recs.sort((a, b) => {
-    const ta = a.meta.published_at ? Date.parse(a.meta.published_at) : 0;
-    const tb = b.meta.published_at ? Date.parse(b.meta.published_at) : 0;
-    return tb - ta;
-  });
-  return recs.slice(0, limit);
+  return latestVideos(getEvent(eventId)?.videoIds ?? [], limit);
 }
 
 // ─── stance distribution ─────────────────────────────────────────────
@@ -633,9 +643,9 @@ export function getCoMentionedEntities(
   if (!ent) return [];
   const counts = new Map<string, number>();
   for (const vid of ent.videoIds) {
-    const v = getVideo(vid);
+    const v = getVideoFacts(vid);
     if (!v) continue;
-    for (const eid of v.canonical_entity_ids || []) {
+    for (const eid of v.entities || []) {
       if (eid === focalEntityId) continue;
       counts.set(eid, (counts.get(eid) || 0) + 1);
     }
@@ -656,11 +666,11 @@ export function getCoMentionedTopics(
   if (!ent) return [];
   const counts = new Map<string, number>();
   for (const vid of ent.videoIds) {
-    const v = getVideo(vid);
-    if (!v?.canonical_topic_id) continue;
+    const v = getVideoFacts(vid);
+    if (!v?.topic) continue;
     counts.set(
-      v.canonical_topic_id,
-      (counts.get(v.canonical_topic_id) || 0) + 1
+      v.topic,
+      (counts.get(v.topic) || 0) + 1
     );
   }
   return [...counts.entries()]
@@ -679,9 +689,9 @@ export function getCoMentionedEvents(
   if (!ent) return [];
   const counts = new Map<string, number>();
   for (const vid of ent.videoIds) {
-    const v = getVideo(vid);
+    const v = getVideoFacts(vid);
     if (!v) continue;
-    for (const eid of v.canonical_event_ids || []) {
+    for (const eid of v.events || []) {
       counts.set(eid, (counts.get(eid) || 0) + 1);
     }
   }
