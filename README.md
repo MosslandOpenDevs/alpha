@@ -134,6 +134,28 @@ from a release:
 cd ~/alpha && pm2 start ecosystem.deploy.config.cjs && pm2 save
 ```
 
+The edge routes to the primary on port 6900 and falls back to the standby on
+6901. Both run the same build after a successful deploy. Configure both proxy
+locations with the same upstream (replace `ORIGIN` with the private address):
+
+```nginx
+upstream alpha_web_pool {
+    zone alpha_web_pool 64k;
+    server ORIGIN:6900 max_fails=1 fail_timeout=2s;
+    server ORIGIN:6901 backup;
+}
+# In each existing location, preserve its headers and timeout settings:
+# proxy_pass http://alpha_web_pool;
+```
+
+The deploy script waits for the standby before swapping the primary and
+waits for the new primary before replacing the standby. For initial setup,
+set `ALPHA_WEB_RELEASE` to the built release directory and start
+`ecosystem.standby.config.cjs` with PM2, check its health from the edge,
+then enable the upstream. The standby binds to the Tailscale IPv4 address
+or to loopback. Set `ALPHA_STANDBY_HOST` in the deployer's environment for
+a different private interface.
+
 Operator controls: `scripts/deploy.sh --check` reports without changing
 anything; `touch ~/alpha/.git/alpha-deploy-hold` pauses deploys (do this
 *before* rolling back by hand, or the poller will put `main` back within a
