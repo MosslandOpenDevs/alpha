@@ -14,6 +14,7 @@ import { getHeartbeat, readOffHost } from "./cron-heartbeat";
 import { assetCoverage, isCallableAsset } from "./prices";
 import { todayAiSpendUsd } from "./grok";
 import { recentAuditRuns, type AuditRun } from "./audit-log";
+import { AUDIT_PAUSE, type AuditPause } from "./audit-pause";
 import { getAllEntities, getStubAssetEntities } from "./mic";
 import { hasEnoughPageContext } from "./persona-post";
 
@@ -224,6 +225,9 @@ export type AuditSummary = {
   /** Last attempt as recorded by the cron itself, including runs that wrote no
    *  summary because every call errored. */
   lastRun: { at: string; status: string; note: string | null } | null;
+  /** Set while the weekly measurement is switched off (lib/audit-pause.ts).
+   *  `latest` and `lastRun` then describe the last run before the pause. */
+  paused: AuditPause | null;
 };
 
 function getAuditSummary(): AuditSummary {
@@ -251,6 +255,7 @@ function getAuditSummary(): AuditSummary {
     lastRun: hb
       ? { at: hb.lastRunAt, status: hb.lastStatus, note: hb.lastNote }
       : null,
+    paused: AUDIT_PAUSE,
   };
 }
 
@@ -575,6 +580,26 @@ export function getSystemHealth(): {
       // 94-day stall (last run 2026-05-18, seen 2026-08-20) never paged
       // anyone. The rate keeps its own place beside the subsystems.
       const hb = getHeartbeat("alpha-audit-cron");
+      if (audit.paused) {
+        // Switched off on purpose (lib/audit-pause.ts). Neither the age of the
+        // last run nor its failed heartbeat is a liveness problem any more, so
+        // the row reports `info` — visible, but out of the roll-up and of
+        // ?strict=1. The last result and last attempt stay readable in `audit`.
+        const paused = toSubsystem({
+          key: "audit_cron",
+          label: "LLM citation audit cron (측정 중단)",
+          cadence: "측정 중단",
+          lastAt: hb?.lastRunAt ?? (audit.latest ? `${audit.latest.date}T02:00:00Z` : null),
+          latestDate: audit.latest?.date ?? null,
+          warnAfterSec: 9 * ONE_DAY,
+          failAfterSec: 16 * ONE_DAY,
+          note:
+            `측정 중단 (${audit.paused.since}부터). ` +
+            (audit.latest ? `마지막 측정 ${audit.latest.date}.` : "측정 기록 없음.") +
+            (hb ? ` 마지막 시도 ${hb.lastStatus}.` : ""),
+        });
+        return { ...paused, status: "info" as Status };
+      }
       const sub = toSubsystem({
         key: "audit_cron",
         label: "LLM citation audit cron (실행 여부)",

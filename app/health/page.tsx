@@ -120,9 +120,17 @@ export default function HealthPage() {
           <div className="flex items-baseline justify-between mb-3">
             <h2 className="text-base font-semibold">LLM citation audit</h2>
             <span className="text-xs text-[var(--muted)] font-mono">
-              매주 월 11:00 KST
+              {health.audit.paused
+                ? `측정 중단 · ${health.audit.paused.since}부터`
+                : "매주 월 11:00 KST"}
             </span>
           </div>
+          {health.audit.paused && (
+            <p className="mb-3 text-sm text-zinc-700">
+              주간 측정을 중단했습니다. 아래는 중단 전 마지막 측정과 시도
+              기록입니다.
+            </p>
+          )}
           {health.audit.latest ? (
             <>
               <div className="flex items-baseline gap-2 mb-3 font-mono">
@@ -141,7 +149,7 @@ export default function HealthPage() {
                 </span>
                 <span className="ml-auto text-xs text-[var(--muted)]">
                   {health.audit.latest.date}
-                  {health.audit.ageDays != null && health.audit.ageDays > 10 && (
+                  {!health.audit.paused && health.audit.ageDays != null && health.audit.ageDays > 10 && (
                     <span className="text-amber-600">
                       {" "}· {health.audit.ageDays}일 전
                     </span>

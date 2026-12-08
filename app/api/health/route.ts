@@ -76,6 +76,9 @@ export async function GET(req: Request) {
         latest_rate: sys.audit.latestRate,
         age_days: sys.audit.ageDays,
         last_run: sys.audit.lastRun,
+        // Non-null while the weekly measurement is switched off; the fields
+        // above then describe the last run before the pause.
+        paused: sys.audit.paused,
         runs: sys.audit.runs.map((r) => ({
           date: r.date,
           answers: r.answers,
