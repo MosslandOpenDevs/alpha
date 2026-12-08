@@ -69,6 +69,7 @@ type Audit = {
   latest_date?: string | null;
   latest_rate?: number | null;
   age_days?: number | null;
+  paused?: { since: string } | null;
 };
 type Probe = {
   level: Level;
@@ -215,6 +216,13 @@ function auditLine(p: Probe): string {
   // report a content result we never actually got.
   if (p.level === "down") return "\n📊 citation audit: 확인 불가 (health 응답 없음)";
   const a = p.audit;
+  if (a?.paused) {
+    const last =
+      a.latest_date && a.latest_rate != null
+        ? ` · 마지막 측정 ${a.latest_date}: ${Math.round(a.latest_rate * 1000) / 10}%`
+        : "";
+    return `\n📊 citation audit: 측정 중단 (${a.paused.since}부터)${last}`;
+  }
   if (!a || !a.latest_date) return "\n📊 citation audit: 아직 기록된 실행이 없습니다";
   const rate =
     a.latest_rate == null ? "—" : `${Math.round(a.latest_rate * 1000) / 10}%`;

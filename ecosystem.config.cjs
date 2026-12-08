@@ -189,10 +189,13 @@ module.exports = {
       // PM2 runs a job once when it is first registered; --scheduled makes
       // that first run free unless it really is Monday 11:xx KST, so a
       // redeploy cannot burn 30 gpt-4o web_search queries.
+      //
+      // Paused since 2026-12-08 (lib/audit-pause.ts): the entry stays so the
+      // app set does not change, but the script exits before any query.
       name: "alpha-audit-cron",
       script: "scripts/audit-auto.ts --scheduled",
       cronRestart: "0 2 * * 1",
-      note: "매주 월요일 11:00 KST — LLM citation audit (30 query × gpt-4o web_search)",
+      note: "측정 중단 (2026-12-08~) — 원래 매주 월요일 11:00 KST LLM citation audit",
     }),
   ],
 };

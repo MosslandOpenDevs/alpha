@@ -8,6 +8,9 @@
  *   pnpm tsx scripts/audit-auto.ts --query=Q26        # 단일 질의
  *   pnpm tsx scripts/audit-auto.ts --scheduled        # 월요일 11시 KST에만, 중복 제외
  *
+ * 측정 중단: lib/audit-pause.ts 의 AUDIT_PAUSE 가 설정돼 있으면 어떤 인자로 실행해도
+ * 질의를 보내지 않고 바로 끝납니다 (heartbeat·기존 결과도 건드리지 않음).
+ *
  * 결과 저장: <AUDIT_RESULTS_DIR>/[YYYY-MM-DD]-auto.json (lib/audit-log.ts auditResultsDir)
  *
  * 비용: gpt-4o + web_search 30 query ~$0.20-0.40 (web_search 호출당 fee 별도).
@@ -155,6 +158,16 @@ function parseFlag(args: string[], name: string): string | undefined {
 }
 
 async function main() {
+  // Paused: leave before anything is read, written or billed. No heartbeat on
+  // purpose — the last real attempt stays on record as it happened.
+  const { AUDIT_PAUSE } = await import("../lib/audit-pause");
+  if (AUDIT_PAUSE) {
+    console.log(
+      `Citation audit is paused since ${AUDIT_PAUSE.since} (lib/audit-pause.ts); nothing to do.`
+    );
+    return;
+  }
+
   const { isScheduledNow } = await import("../lib/kst");
   // Beside the persistent DB, never cwd/docs — see lib/audit-log.ts.
   const { auditResultsDir } = await import("../lib/audit-log");
