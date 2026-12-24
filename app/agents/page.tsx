@@ -148,7 +148,17 @@ export default function AgentsIndex() {
       </section>
 
       <footer className="mt-12 border-t border-[var(--line)] pt-4 text-xs text-[var(--muted)]">
-        <span>한국 AI기본법 (2026 시행) 및 EU AI Act Art.50 disclosure 요건 준수</span>
+        <span>
+          AI persona by Alpha · 합성 캐릭터 (1:1 모방 X) ·{" "}
+          <a
+            href="https://github.com/mossland/Disclosure-and-Materials/blob/main/disclosures/2026/2026-09-16_ai-content-labelling-policy.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[var(--moss)] hover:underline"
+          >
+            AI 생성 콘텐츠 표시 정책 v1.0
+          </a>
+        </span>
       </footer>
     </main>
   );
