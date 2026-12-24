@@ -276,4 +276,4 @@ MIT — see [LICENSE](./LICENSE).
 
 ---
 
-Authoring: **AI-assisted · human review pending before publication** (this AI labelling statement revision only) · [AI-Generated Content Labelling Policy v1.0](https://github.com/mossland/Disclosure-and-Materials/blob/main/disclosures/2026/2026-09-16_ai-content-labelling-policy.md)
+Authoring: **AI-assisted · human-reviewed** (December 2026 AI labelling correction and notice only) · [AI-Generated Content Labelling Policy v1.0](https://github.com/mossland/Disclosure-and-Materials/blob/main/disclosures/2026/2026-09-16_ai-content-labelling-policy.md)
