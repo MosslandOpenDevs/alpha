@@ -1,17 +1,36 @@
 /**
- * Grok API 클라이언트 — xAI compatible OpenAI-style chat completions.
+ * LLM 클라이언트 — xAI Grok (기본) 또는 Claude.
  *
- * env: GROK_API_KEY, GROK_MODEL (default: grok-4-1-fast-non-reasoning)
+ * env: AI_PROVIDER=grok   → GROK_API_KEY, GROK_MODEL (default: grok-4-1-fast-non-reasoning)
+ *      AI_PROVIDER=claude → ANTHROPIC_API_KEY, CLAUDE_MODEL (default: claude-haiku-5-5)
  *
  * 비용 추적: 모든 호출이 ai_runs 테이블에 cost_usd로 기록 (W1 캐시 §1.3).
  */
 
 import crypto from "node:crypto";
+import { claudeCompletion } from "./claude";
 import { getDb } from "./db";
 import { kstClock, kstDayBounds } from "./kst";
 
 const GROK_API_BASE = "https://api.x.ai/v1";
-const DEFAULT_MODEL = process.env.GROK_MODEL || "grok-4-1-fast-non-reasoning";
+
+type AiProvider = "grok" | "claude";
+
+function resolveProvider(): AiProvider {
+  const value = process.env.AI_PROVIDER?.trim() || "grok";
+  // A typo must not silently keep billing the provider we meant to leave.
+  if (value !== "grok" && value !== "claude") {
+    throw new Error(`AI_PROVIDER must be "grok" or "claude", got "${value}"`);
+  }
+  return value;
+}
+
+export const AI_PROVIDER = resolveProvider();
+export const AI_LABEL = AI_PROVIDER === "claude" ? "Claude" : "Grok";
+const DEFAULT_MODEL =
+  AI_PROVIDER === "claude"
+    ? process.env.CLAUDE_MODEL || "claude-haiku-5-5"
+    : process.env.GROK_MODEL || "grok-4-1-fast-non-reasoning";
 
 // xAI grok-4-1-fast-non-reasoning pricing (per 1M tokens, 추정)
 // 정확 가격은 xAI 공식 문서 — 변동 시 갱신
@@ -20,7 +39,23 @@ const PRICING = {
   outputUsdPerMillion: 0.5,
 };
 
-export const GROK_AVAILABLE = !!process.env.GROK_API_KEY;
+/** Claude list prices per 1M tokens: https://platform.claude.com/docs/en/about-claude/pricing */
+export function claudeCostUsd(model: string, inputTokens: number, outputTokens: number): number {
+  let price: [number, number];
+  if (model.startsWith("claude-haiku-5-5")) {
+    // The whole request moves to the higher card once the prompt passes 100K.
+    price = inputTokens > 100_000 ? [0.5, 2.5] : [0.1, 0.5];
+  } else if (model.startsWith("claude-sonnet-5")) {
+    price = [2, 10];
+  } else {
+    // Unknown models are priced as Opus 5.6 so the daily spend cap errs early.
+    price = [4, 20];
+  }
+  return (inputTokens * price[0] + outputTokens * price[1]) / 1_000_000;
+}
+
+const API_KEY_NAME = AI_PROVIDER === "claude" ? "ANTHROPIC_API_KEY" : "GROK_API_KEY";
+export const AI_AVAILABLE = !!process.env[API_KEY_NAME];
 
 export type ChatMessage = {
   role: "system" | "user" | "assistant";
@@ -145,30 +180,11 @@ function writeCache(args: {
     );
 }
 
-export async function chat(
+async function grokCompletion(
+  model: string,
   messages: ChatMessage[],
-  opts: ChatOptions = {}
-): Promise<ChatResult> {
-  if (!GROK_AVAILABLE) {
-    throw new Error("GROK_API_KEY not set");
-  }
-
-  const model = opts.model || DEFAULT_MODEL;
-  const promptVersion = opts.promptVersion || "v1";
-  const inputHash = hashInput(model, promptVersion, messages);
-
-  const cached = readCache(inputHash);
-  if (cached) {
-    try {
-      opts.validateContent?.(cached.content);
-      return { ...cached, cacheHit: true };
-    } catch {
-      // A validator introduced after an older run may discover a poisoned
-      // cache entry. Keep it for provenance until a validated fresh response
-      // atomically replaces this exact prompt hash below.
-    }
-  }
-
+  opts: ChatOptions
+): Promise<{ content: string; usage?: ChatResult["usage"] }> {
   const body = {
     model,
     messages,
@@ -194,14 +210,45 @@ export async function chat(
     choices: { message: { content: string } }[];
     usage?: ChatResult["usage"];
   };
-  const content = data.choices[0]?.message?.content || "";
+  return { content: data.choices[0]?.message?.content || "", usage: data.usage };
+}
+
+export async function chat(
+  messages: ChatMessage[],
+  opts: ChatOptions = {}
+): Promise<ChatResult> {
+  if (!AI_AVAILABLE) {
+    throw new Error(`${API_KEY_NAME} not set`);
+  }
+
+  const model = opts.model || DEFAULT_MODEL;
+  const promptVersion = opts.promptVersion || "v1";
+  const inputHash = hashInput(model, promptVersion, messages);
+
+  const cached = readCache(inputHash);
+  if (cached) {
+    try {
+      opts.validateContent?.(cached.content);
+      return { ...cached, cacheHit: true };
+    } catch {
+      // A validator introduced after an older run may discover a poisoned
+      // cache entry. Keep it for provenance until a validated fresh response
+      // atomically replaces this exact prompt hash below.
+    }
+  }
+
+  const { content, usage } =
+    AI_PROVIDER === "claude"
+      ? await claudeCompletion(model, messages, opts.maxTokens ?? 800)
+      : await grokCompletion(model, messages, opts);
   opts.validateContent?.(content);
-  const usage = data.usage;
-  const costUsd = usage
-    ? (usage.prompt_tokens * PRICING.inputUsdPerMillion +
-        usage.completion_tokens * PRICING.outputUsdPerMillion) /
-      1_000_000
-    : 0;
+  const costUsd = !usage
+    ? 0
+    : AI_PROVIDER === "claude"
+      ? claudeCostUsd(model, usage.prompt_tokens, usage.completion_tokens)
+      : (usage.prompt_tokens * PRICING.inputUsdPerMillion +
+          usage.completion_tokens * PRICING.outputUsdPerMillion) /
+        1_000_000;
 
   writeCache({
     inputHash,
@@ -216,7 +263,7 @@ export async function chat(
 }
 
 /**
- * Today's (KST) non-cached Grok spend — **every** caller, not just crons.
+ * Today's (KST) non-cached AI spend — **every** caller, not just crons.
  *
  * Cron scripts never call `addCost()`: that counter enforces the per-IP and
  * global ceiling on *user-facing* endpoints, and charging unattended pipeline

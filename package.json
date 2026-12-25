@@ -12,6 +12,7 @@
     "audit:deps": "pnpm audit --audit-level=high"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "@streamparser/json": "0.0.26",
     "better-sqlite3": "^12.9.0",
     "next": "16.4.5",

@@ -82,7 +82,7 @@ export default function AskPage() {
       )}
 
       <footer className="mt-16 border-t border-[var(--line)] pt-4 text-xs text-[var(--muted)]">
-        <span>RAG over Alpha canonical store · Grok-4-1-fast-non-reasoning</span>
+        <span>RAG over Alpha canonical store</span>
         <span className="mx-2">·</span>
         <span>모든 답변은 출처 링크와 함께</span>
       </footer>

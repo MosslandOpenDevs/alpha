@@ -1,4 +1,5 @@
 import { getSystemHealth, fmtKst, fmtAge, type Status } from "@/lib/health";
+import { AI_LABEL } from "@/lib/grok";
 import { SITE } from "@/lib/seo";
 import type { Metadata } from "next";
 
@@ -93,7 +94,7 @@ export default function HealthPage() {
             />
           </div>
           <div className="mt-3 flex items-baseline gap-2 border-t border-[var(--line)] pt-3 font-mono text-sm">
-            <span className="text-[var(--muted)]">Grok 총지출 (전체 호출자)</span>
+            <span className="text-[var(--muted)]">{AI_LABEL} 총지출 (전체 호출자)</span>
             <span className="font-semibold">
               ${health.costBudget.pipelineCostUsd.toFixed(4)}
             </span>
@@ -107,7 +108,7 @@ export default function HealthPage() {
             개별 IP 는 별도 per-minute / per-day token bucket (lib/rate-limit.ts).
             cron 파이프라인 지출은 cap 에 포함되지 않습니다 — 무인 작업이 실제
             방문자의 /api/ask 를 막으면 안 되기 때문입니다. 아래 줄은 오늘
-            비캐시 Grok 호출의 <strong>전체</strong> 합계라 위 막대와 일부
+            비캐시 {AI_LABEL} 호출의 <strong>전체</strong> 합계라 위 막대와 일부
             겹칩니다 (alpha_ai_runs 에 호출자 구분이 없음) — 두 값을 더하지
             마세요. 주간 OpenAI citation audit 은 별도 과금이라 미포함입니다.
           </p>
