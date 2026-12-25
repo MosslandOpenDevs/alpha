@@ -59,7 +59,7 @@ Alpha (Next.js 16 + Tailwind v4 + SQLite)
 - **Runtime**: Next.js 16 (App Router) + React 19 + TypeScript
 - **Style**: Tailwind v4, Pretendard Variable (self-hosted via `next/font/local`) + Source Serif 4
 - **DB**: SQLite (better-sqlite3, WAL)
-- **AI**: xAI Grok (`grok-4-1-fast-non-reasoning`) + OpenAI embeddings (`text-embedding-3-small`)
+- **AI**: xAI Grok (`grok-4-1-fast-non-reasoning`, default) or Claude (`claude-haiku-5-5`), chosen by `AI_PROVIDER` + OpenAI embeddings (`text-embedding-3-small`)
 - **Macro**: BOK ECOS (KR) + FRED (US) + CoinGecko free tier
 - **Process**: PM2 (1 web + cron apps, declared in `ecosystem.config.cjs`)
 - **SEO**: 3-class robots.txt (search/user/training bots), JSON-LD (Article, NewsArticle, QAPage, FAQPage, NewsEvent, DefinedTerm, Person, Organization, BreadcrumbList), reciprocal ko↔en hreflang, dynamic OG images, favicon + apple-touch-icon + web manifest (PWA), llms.txt, sitemap
@@ -98,7 +98,10 @@ on every Next.js upgrade.
 | `DB_PATH` | SQLite file location | `./data/alpha-dev.sqlite` |
 | `MIC_DATA_PATH` | Directory holding `canonical-*.json` + `yt-*.json` from a SignalMap pipeline run | `./mic-data` |
 | `SIGNALMAP_ROOT` | (optional) checked-out SignalMap repo for `seed/channels.json` | `../signalmap` |
-| `GROK_API_KEY` | xAI Grok | required for AI features |
+| `AI_PROVIDER` | `grok` or `claude`; any other value fails at startup | `grok` |
+| `GROK_API_KEY` | xAI Grok | required for AI features when `AI_PROVIDER=grok` |
+| `ANTHROPIC_API_KEY` | Claude API | required for AI features when `AI_PROVIDER=claude` |
+| `CLAUDE_MODEL` | Claude model ID | `claude-haiku-5-5` |
 | `OPENAI_API_KEY` | embeddings + audit | required for hybrid search |
 | `TRUSTED_PROXY_HOPS` | how many `X-Forwarded-For` entries to skip from the right when keying per-IP rate limits. `0` = the address our nearest proxy connected from, which is right for a single nginx that appends the peer. Raising it past the real proxy count reads caller-supplied bytes | `0` |
 | `INDEXNOW_ADMIN_TOKEN` | bearer token to authorize `GET/POST /api/admin/indexnow`; the endpoint is disabled when unset | optional |
