@@ -10,6 +10,7 @@
 
 import { getDb } from "./db";
 import { chat } from "./grok";
+import { jsonLengthCheck } from "./length-check";
 import {
   getEntity,
   getTopic,
@@ -174,7 +175,12 @@ export async function generateSynthesis(
       { role: "system", content: "당신은 한국 미디어 큐레이터입니다. 사실 + 다중 시각 + 출처 직링크가 핵심입니다." },
       { role: "user", content: prompt },
     ],
-    { promptVersion: PROMPT_VERSION, maxTokens: 600, temperature: 0.3 }
+    {
+      promptVersion: PROMPT_VERSION,
+      maxTokens: 600,
+      temperature: 0.3,
+      lengthCheck: jsonLengthCheck({ oneLine: 80, why: 120, points: 40 }),
+    }
   );
 
   let parsed: {

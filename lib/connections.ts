@@ -10,6 +10,7 @@
 
 import { getDb } from "./db";
 import { chat } from "./grok";
+import { jsonLengthCheck } from "./length-check";
 import {
   getEntity,
   getVideo,
@@ -181,7 +182,12 @@ export async function generateConnection(
       },
       { role: "user", content: prompt },
     ],
-    { promptVersion: PROMPT_VERSION, maxTokens: 200, temperature: 0.3 }
+    {
+      promptVersion: PROMPT_VERSION,
+      maxTokens: 200,
+      temperature: 0.3,
+      lengthCheck: jsonLengthCheck({ hypothesis: 80 }),
+    }
   );
 
   let parsed: { hypothesis: string; relationType: string; confidence: string };

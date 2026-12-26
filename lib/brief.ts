@@ -23,6 +23,7 @@
 import { getDb } from "./db";
 import { kstDayBounds } from "./kst";
 import { chat } from "./grok";
+import { jsonLengthCheck } from "./length-check";
 import {
   getAllEntities,
   getAllTopics,
@@ -426,7 +427,13 @@ ${block(inp.eventLines)}
       },
       { role: "user", content: prompt },
     ],
-    { promptVersion: PROMPT_VERSION, maxTokens: 900, temperature: 0.3, validateContent: parseBriefResponse }
+    {
+      promptVersion: PROMPT_VERSION,
+      maxTokens: 900,
+      temperature: 0.3,
+      validateContent: parseBriefResponse,
+      lengthCheck: jsonLengthCheck({ oneLine: 80, why: 120, points: 40 }),
+    }
   );
 
   const parsed = parseBriefResponse(result.content);
