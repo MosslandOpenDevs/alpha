@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import { getDb } from "./db";
 import { chat } from "./grok";
+import { answerCheck } from "./length-check";
 import { search, hybridSearch } from "./search";
 import { getEntity, getTopic, getEvent } from "./mic";
 import { getSynthesis } from "./synthesis";
@@ -311,7 +312,12 @@ ${question}
       },
       { role: "user", content: prompt },
     ],
-    { promptVersion: PROMPT_VERSION, maxTokens: 500, temperature: 0.3 }
+    {
+      promptVersion: PROMPT_VERSION,
+      maxTokens: 500,
+      temperature: 0.3,
+      lengthCheck: answerCheck(300),
+    }
   );
 
   const answer = result.content.trim();

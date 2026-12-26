@@ -13,6 +13,7 @@
 import { getDb } from "./db";
 import { kstDayBounds } from "./kst";
 import { chat } from "./grok";
+import { jsonLengthCheck } from "./length-check";
 import {
   formatPulseLoadDiagnostics,
   getAllPulses,
@@ -426,6 +427,7 @@ points 는 3~5개. 해당 근거가 자료에 없는 슬롯은 생략하고, 슬
       maxTokens: 700,
       temperature: 0.3,
       validateContent: parseWhyMovedResponse,
+      lengthCheck: jsonLengthCheck({ oneLine: 80, why: 120, points: 50 }),
     }
   );
 

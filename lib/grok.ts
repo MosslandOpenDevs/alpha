@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { claudeCompletion } from "./claude";
 import { getDb } from "./db";
 import { kstClock, kstDayBounds } from "./kst";
+import type { LengthCheck } from "./length-check";
 
 const GROK_API_BASE = "https://api.x.ai/v1";
 
@@ -70,6 +71,8 @@ export type ChatOptions = {
   promptVersion?: string;
   /** Reject malformed model output before it can enter the shared cache. */
   validateContent?: (content: string) => void;
+  /** Claude only: lists what breaks the prompt's length limits. See shorten(). */
+  lengthCheck?: LengthCheck;
 };
 
 export type ChatResult = {
@@ -213,8 +216,83 @@ async function grokCompletion(
   return { content: data.choices[0]?.message?.content || "", usage: data.usage };
 }
 
-export async function chat(
+const LENGTH_NOTE =
+  "글자 수 한도(≤N자)는 공백을 포함한 상한이다. 한도의 80% 안팎으로 짧게 쓴다.";
+
+/** Appended before hashing, so Grok's messages and cache keys stay as they were. */
+function withLengthNote(messages: ChatMessage[]): ChatMessage[] {
+  return [...messages, { role: "system", content: LENGTH_NOTE }];
+}
+
+/**
+ * Asks once for a shorter answer when the first one breaks a limit. Whichever
+ * answer has fewer problems is kept, and never cut: a sentence chopped at the
+ * limit reads worse than one a few characters over it.
+ */
+async function shorten(
+  first: ChatResult,
+  model: string,
   messages: ChatMessage[],
+  opts: ChatOptions,
+  check: LengthCheck
+): Promise<ChatResult> {
+  let problems: string[];
+  try {
+    problems = check(first.content);
+  } catch {
+    return first; // Malformed: the caller's own parser reports it.
+  }
+  if (problems.length === 0) return first;
+
+  let retry: Awaited<ReturnType<typeof claudeCompletion>>;
+  try {
+    retry = await claudeCompletion(
+      model,
+      [
+        ...messages,
+        { role: "assistant", content: first.content },
+        {
+          role: "user",
+          content: [
+            "다음을 고쳐 같은 형식으로 전체를 다시 출력:",
+            ...problems.map((p) => `- ${p}`),
+            "사실·수치·추정형 표현, 항목 수와 나머지 내용은 바꾸지 않는다.",
+          ].join("\n"),
+        },
+      ],
+      opts.maxTokens ?? 800
+    );
+  } catch (error) {
+    // The first answer is usable, so a failed rewrite must not lose it.
+    console.warn(`[ai] rewrite failed, keeping the first answer: ${(error as Error).message}`);
+    return first;
+  }
+
+  let better = false;
+  try {
+    opts.validateContent?.(retry.content);
+    better = check(retry.content).length < problems.length;
+  } catch {
+    // A malformed rewrite loses to the first answer.
+  }
+  const before = first.usage;
+  return {
+    ...first,
+    content: better ? retry.content : first.content,
+    // Both calls are billed, whichever answer is kept.
+    costUsd:
+      first.costUsd +
+      claudeCostUsd(model, retry.usage.prompt_tokens, retry.usage.completion_tokens),
+    usage: before && {
+      prompt_tokens: before.prompt_tokens + retry.usage.prompt_tokens,
+      completion_tokens: before.completion_tokens + retry.usage.completion_tokens,
+      total_tokens: before.total_tokens + retry.usage.total_tokens,
+    },
+  };
+}
+
+export async function chat(
+  input: ChatMessage[],
   opts: ChatOptions = {}
 ): Promise<ChatResult> {
   if (!AI_AVAILABLE) {
@@ -222,6 +300,8 @@ export async function chat(
   }
 
   const model = opts.model || DEFAULT_MODEL;
+  const lengthCheck = AI_PROVIDER === "claude" ? opts.lengthCheck : undefined;
+  const messages = lengthCheck ? withLengthNote(input) : input;
   const promptVersion = opts.promptVersion || "v1";
   const inputHash = hashInput(model, promptVersion, messages);
 
@@ -250,16 +330,21 @@ export async function chat(
           usage.completion_tokens * PRICING.outputUsdPerMillion) /
         1_000_000;
 
+  const first: ChatResult = { content, usage, costUsd, cacheHit: false };
+  const result = lengthCheck
+    ? await shorten(first, model, messages, opts, lengthCheck)
+    : first;
+
   writeCache({
     inputHash,
     model,
     promptVersion,
-    output: content,
-    usage,
-    costUsd,
+    output: result.content,
+    usage: result.usage,
+    costUsd: result.costUsd,
   });
 
-  return { content, usage, costUsd, cacheHit: false };
+  return result;
 }
 
 /**
