@@ -110,7 +110,10 @@ for (const [scenario, calls, status] of [
     const run = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(mock),
       "--import", "tsx", "scripts/generate-why-moved.ts"], {
       encoding: "utf8",
-      env: { ...process.env, DB_PATH: dbFile, MIC_DATA_PATH: dir, GROK_API_KEY: "test", SCENARIO: scenario },
+      // The script reads .env.local from the working directory, and on the box that
+      // file can say AI_PROVIDER=claude. The fake provider above answers in Grok's
+      // format, so pin the provider: a variable that is set beats the file.
+      env: { ...process.env, DB_PATH: dbFile, MIC_DATA_PATH: dir, GROK_API_KEY: "test", AI_PROVIDER: "grok", SCENARIO: scenario },
     });
     assert.equal(run.status, status === "ok" ? 0 : 1, run.stderr);
     assert.equal(run.stdout.match(/fake-provider-call/g)?.length, calls);
