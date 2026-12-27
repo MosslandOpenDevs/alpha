@@ -91,35 +91,53 @@ it("keeps invalid briefs out of the response cache and replaces a legacy invalid
   }
 });
 
-for (const [scenario, calls, status] of [
-  ["recovers", 3, "ok"], ["always-malformed", 3, "error"], ["upstream-503", 2, "error"],
-] as const) {
-  it(`why-moved ${scenario} makes ${calls} provider attempts across two articles`, () => {
-    const dbFile = path.join(dir, scenario + ".sqlite");
-    const mock = `
-      let count = 0;
-      globalThis.fetch = async () => {
-        console.log("fake-provider-call");
-        count++;
-        if (process.env.SCENARIO === "upstream-503") return new Response("", {status: 503});
-        const article = process.env.SCENARIO === "recovers" && count > 1
-          ? { oneLine: "headline", why: "detail", points: ["first", "second", "third"] } : {};
-        return Response.json({choices: [{message: {content: JSON.stringify(article)}}]});
-      };
-    `;
-    const run = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(mock),
-      "--import", "tsx", "scripts/generate-why-moved.ts"], {
-      encoding: "utf8",
-      env: { ...process.env, DB_PATH: dbFile, MIC_DATA_PATH: dir, GROK_API_KEY: "test", SCENARIO: scenario },
+// Both providers, because the box runs one and can be switched back to the
+// other. The script reads .env.local from the working directory, so the
+// provider is set here: a variable that is set beats the file, and the result
+// no longer depends on what the box's file says.
+//
+// A 503 costs Grok one call per article. The Anthropic SDK retries it twice
+// first, so Claude makes three.
+for (const provider of ["grok", "claude"] as const) {
+  for (const [scenario, calls, status] of [
+    ["recovers", 3, "ok"], ["always-malformed", 3, "error"],
+    ["upstream-503", provider === "claude" ? 6 : 2, "error"],
+  ] as const) {
+    it(`why-moved ${scenario} makes ${calls} ${provider} attempts across two articles`, () => {
+      const dbFile = path.join(dir, provider + "-" + scenario + ".sqlite");
+      const mock = `
+        let count = 0;
+        globalThis.fetch = async () => {
+          console.log("fake-provider-call");
+          count++;
+          if (process.env.SCENARIO === "upstream-503") return new Response("", {status: 503});
+          const article = process.env.SCENARIO === "recovers" && count > 1
+            ? { oneLine: "headline", why: "detail", points: ["first", "second", "third"] } : {};
+          const text = JSON.stringify(article);
+          return Response.json(process.env.AI_PROVIDER === "claude"
+            ? { id: "msg_1", type: "message", role: "assistant", model: "claude-haiku-5-5",
+                content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null,
+                usage: { input_tokens: 1, output_tokens: 1 } }
+            : { choices: [{ message: { content: text } }] });
+        };
+      `;
+      const run = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(mock),
+        "--import", "tsx", "scripts/generate-why-moved.ts"], {
+        encoding: "utf8",
+        env: {
+          ...process.env, DB_PATH: dbFile, MIC_DATA_PATH: dir, SCENARIO: scenario,
+          AI_PROVIDER: provider, GROK_API_KEY: "test", ANTHROPIC_API_KEY: "test",
+        },
+      });
+      assert.equal(run.status, status === "ok" ? 0 : 1, run.stderr);
+      assert.equal(run.stdout.match(/fake-provider-call/g)?.length, calls);
+      const db = new Database(dbFile, { readonly: true });
+      try {
+        assert.deepEqual(db.prepare("SELECT last_status FROM alpha_cron_heartbeats WHERE name=?")
+          .get("alpha-why-moved-cron"), { last_status: status });
+      } finally {
+        db.close();
+      }
     });
-    assert.equal(run.status, status === "ok" ? 0 : 1, run.stderr);
-    assert.equal(run.stdout.match(/fake-provider-call/g)?.length, calls);
-    const db = new Database(dbFile, { readonly: true });
-    try {
-      assert.deepEqual(db.prepare("SELECT last_status FROM alpha_cron_heartbeats WHERE name=?")
-        .get("alpha-why-moved-cron"), { last_status: status });
-    } finally {
-      db.close();
-    }
-  });
+  }
 }
