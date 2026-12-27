@@ -10,10 +10,16 @@
 
 import { chat, type ChatMessage } from "./grok";
 import { getDb } from "./db";
+import { jsonLengthCheck } from "./length-check";
 import { getBriefSummary, type BriefSummary } from "./brief";
 import crypto from "node:crypto";
 
-const PROMPT_VERSION = "brief-translate-v1";
+// v2 (2026-12-27): the limits are now stated and checked. Before, they lived
+// only in a comment, and Claude wrote a 304-character "why".
+const PROMPT_VERSION = "brief-translate-v2";
+
+/** Characters, English. Quotes are verbatim, so they have no limit. */
+const LIMITS = { oneLine: 90, why: 160, points: 110 };
 
 export type BriefSummaryEn = {
   date: string;
@@ -102,8 +108,8 @@ export async function generateBriefEn(date: string): Promise<
   const cached = getBriefEn(date);
   if (cached) return { en: cached, cacheHit: true, costUsd: 0 };
 
-  // Build a translation prompt. Keep Smart Brevity: one-line ≤ 90 chars
-  // English (longer than Korean naturally), points each ≤ 110 chars.
+  // Build a translation prompt. Keep Smart Brevity; English runs longer than
+  // Korean, so LIMITS are looser than the Korean brief's.
   const messages: ChatMessage[] = [
     {
       role: "system",
@@ -113,6 +119,9 @@ export async function generateBriefEn(date: string): Promise<
         "and named entities exactly. Keep the same Smart-Brevity tone — one-line is a " +
         "tweet-sized headline, points are tight bullets, quotes are short. Use natural " +
         "English; do not translate word-for-word. " +
+        `Length limits, spaces included: oneLine ≤${LIMITS.oneLine} characters, ` +
+        `why ≤${LIMITS.why} characters, each point ≤${LIMITS.points} characters. ` +
+        "Condense rather than drop facts, and always write in English. " +
         "Output strict JSON with this shape: " +
         `{"oneLine": "...", "why": "...", "points": ["...", ...], "quotes": [{"text": "...", "source": "..."}, ...]}. ` +
         "Do not include any explanation outside the JSON.",
@@ -137,6 +146,7 @@ export async function generateBriefEn(date: string): Promise<
     promptVersion: PROMPT_VERSION,
     temperature: 0.2,
     maxTokens: 1200,
+    lengthCheck: jsonLengthCheck(LIMITS),
   });
 
   let parsed: {

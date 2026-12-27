@@ -25,7 +25,9 @@ import {
 // v2 (2026-08-19): 24-hour KST clock, UTC stamps inside summaries rewritten,
 // confidence + 사후 검증 shown, title fixed, 3–5 points. Bumped so v1 rows are
 // not replayed from cache.
-const PROMPT_VERSION = "why-moved-v2";
+// v3 (2026-12-27): one figure per point. Claude listed every pulse's time and
+// move in a single point, up to 97 characters against the 50 limit.
+const PROMPT_VERSION = "why-moved-v3";
 const KST_OFFSET_MS = 9 * 3600_000;
 
 /** HH:MM in KST, 24-hour. toLocaleTimeString("ko-KR") gave "오전 12:20" for
@@ -402,6 +404,7 @@ ${sourceLines}
   ]
 }
 points 는 3~5개. 해당 근거가 자료에 없는 슬롯은 생략하고, 슬롯끼리 같은 말을 반복하지 않는다.
+한 항목에는 핵심 수치 하나만 쓴다. 시그널이 여러 건이면 가장 큰 변동 하나만 쓰고, 시각·변동률을 나열하지 않는다.
 
 규칙:
 - 한국어 출력
